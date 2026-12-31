@@ -1,0 +1,14 @@
+.env/
+.env
+env/
+
+.git/
+.github/
+
+__pycache__/
+*.log
+*.db
+
+.vs/
+
+README.md
