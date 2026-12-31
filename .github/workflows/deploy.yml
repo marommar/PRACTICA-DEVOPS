@@ -1,0 +1,82 @@
+name: Desplegar en Azure
+
+# Solo arranque manual: se indica el SHA de la imagen que se quiere desplegar
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "SHA completo del commit (etiqueta de la imagen en Docker Hub)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Evita dos despliegues a la vez sobre la misma aplicación
+concurrency:
+  group: despliegue-azure
+  cancel-in-progress: false
+
+env:
+  RESOURCE_GROUP: ${{ secrets.RESOURCE_GROUP }}
+  CONTAINER_APP_NAME: ${{ secrets.CONTAINER_APP }}
+  IMAGE: docker.io/${{ vars.DOCKERHUB_USERNAME }}/${{ vars.DOCKERHUB_REPO }}
+  IMAGE_TAG: ${{ inputs.tag }}
+
+jobs:
+  deploy:
+    name: Desplegar en Container Apps
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      # Falla aquí, sin tocar Azure, si la etiqueta no existe o el repo es privado
+      - name: Comprobar que la imagen existe
+        run: docker manifest inspect "$IMAGE:$IMAGE_TAG" > /dev/null
+
+      - name: Login en Azure
+        uses: azure/login@v3
+        with:
+          creds: '{"clientId":"${{ secrets.AZURE_CLIENT_ID }}","clientSecret":"${{ secrets.AZURE_CLIENT_SECRET }}","subscriptionId":"${{ secrets.AZURE_SUBSCRIPTION_ID }}","tenantId":"${{ secrets.AZURE_TENANT_ID }}"}'
+
+      # La API escucha en el 8080 (ver Dockerfile)
+      - name: Ajustar el puerto
+        run: |
+          az containerapp ingress update \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$RESOURCE_GROUP" \
+            --target-port 8080 \
+            --output none
+
+      # Una sola réplica: SQLite guarda los datos dentro del contenedor
+      - name: Desplegar la imagen
+        run: |
+          az containerapp update \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$RESOURCE_GROUP" \
+            --image "$IMAGE:$IMAGE_TAG" \
+            --max-replicas 1 \
+            --set-env-vars "VERSION=$IMAGE_TAG" \
+            --output none
+
+      # Espera a que responda la versión nueva; si no llega, el pipeline falla
+      - name: Comprobar la versión desplegada
+        run: |
+          URL=$(az containerapp show \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$RESOURCE_GROUP" \
+            --query properties.configuration.ingress.fqdn \
+            --output tsv)
+
+          for intento in $(seq 1 20); do
+            if curl -fsS --max-time 20 "https://$URL/version" | grep -q "$IMAGE_TAG"; then
+              echo "Versión $IMAGE_TAG en marcha"
+              curl -fsS --max-time 20 "https://$URL/health"
+              exit 0
+            fi
+            echo "Intento $intento: todavía no responde la versión nueva"
+            sleep 10
+          done
+
+          echo "::error::La versión $IMAGE_TAG no responde"
+          exit 1
