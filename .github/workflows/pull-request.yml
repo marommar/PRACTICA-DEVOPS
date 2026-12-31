@@ -30,6 +30,7 @@ jobs:
               pip install -r requirements.txt
 
           - name: ejecutar test y guardar exit code
+            shell: bash
             id: tests
             run: |
               mkdir -p test-results
